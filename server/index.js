@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────────
-//  MEGA Biblioteca · Servidor principal
+//  MEGA Biblioteca · Servidor principal (VERSÃO PÚBLICA)
 //  Node.js + Express + megajs
 // ─────────────────────────────────────────────────────────────────
 require('dotenv').config();
@@ -15,10 +15,14 @@ app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, '../public')));
 
+// ── Configuração da pasta específica do Mega ───────────────────
+const MEGA_FOLDER_URL = 'https://mega.nz/folder/SzYVRJrQ#bBKFBRSe30AAepDyXSbqMA';
+const TARGET_PATH = 'Biblioteca de Livros'; // Pasta específica
+
 // ── Estado global ──────────────────────────────────────────────
-let megaStorage  = null;   // instância autenticada
+let megaFolder   = null;   // instância da pasta pública
 let cachedFiles  = [];     // lista de arquivos já carregados
-let syncStatus   = 'disconnected'; // disconnected | connecting | connected | error
+let syncStatus   = 'disconnected';
 let syncError    = '';
 let lastSync     = null;
 
@@ -73,7 +77,7 @@ async function walkNode(node, folderPath = '') {
 
       results.push({
         id:       child.nodeId || child.name,
-        title:    child.name.replace(/\.[^.]+$/, ''), // sem extensão
+        title:    child.name.replace(/\.[^.]+$/, ''),
         filename: child.name,
         ext:      getExt(child.name),
         size:     formatSize(child.size),
@@ -89,65 +93,50 @@ async function walkNode(node, folderPath = '') {
   return results;
 }
 
-// ── Conectar e sincronizar ─────────────────────────────────────
-async function connectMega() {
-  const email    = process.env.MEGA_EMAIL;
-  const password = process.env.MEGA_PASSWORD;
-
-  if (!email || !password) {
-    syncStatus = 'error';
-    syncError  = 'Credenciais não configuradas no arquivo .env';
-    console.error('[MEGA] ❌', syncError);
-    return;
-  }
-
+// ── Conectar à pasta pública do Mega (SEM LOGIN) ───────────────
+async function connectMegaPublic() {
   syncStatus = 'connecting';
   syncError  = '';
-  console.log('[MEGA] 🔄 Conectando como', email, '...');
+  console.log('[MEGA] 🔄 Conectando à pasta pública...');
 
   try {
-    megaStorage = new Storage({ email, password, autologin: false });
-
-    await new Promise((resolve, reject) => {
-      megaStorage.login((err) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
-
-    console.log('[MEGA] ✅ Login bem-sucedido!');
+    // Conectar diretamente à pasta pública (sem autenticação)
+    megaFolder = Storage.fromURL(MEGA_FOLDER_URL);
+    
+    await megaFolder.loadAttributes();
+    
+    console.log('[MEGA] ✅ Conectado à pasta pública!');
+    
+    // Buscar a subpasta "Biblioteca de Livros"
     await syncFiles();
-
+    
   } catch (err) {
     syncStatus = 'error';
-    syncError  = err.message || 'Erro ao conectar com o MEGA';
-    console.error('[MEGA] ❌ Erro de login:', syncError);
-    megaStorage = null;
+    syncError  = err.message || 'Erro ao conectar com a pasta pública do MEGA';
+    console.error('[MEGA] ❌ Erro de conexão:', syncError);
+    megaFolder = null;
   }
 }
 
 async function syncFiles() {
-  if (!megaStorage) return;
+  if (!megaFolder) return;
 
   syncStatus = 'syncing';
   console.log('[MEGA] 🔄 Sincronizando arquivos...');
 
   try {
-    const root = megaStorage.root;
-    const targetFolder = process.env.MEGA_FOLDER?.trim();
-
-    let startNode = root;
-
-    // Se configurou uma pasta específica, procura ela
-    if (targetFolder) {
-      const found = root.children?.find(
-        c => c.directory && c.name.toLowerCase() === targetFolder.toLowerCase()
+    let startNode = megaFolder;
+    
+    // Procurar a pasta "Biblioteca de Livros" dentro da pasta do link
+    if (TARGET_PATH && megaFolder.children) {
+      const found = megaFolder.children.find(
+        c => c.directory && c.name === TARGET_PATH
       );
       if (found) {
         startNode = found;
-        console.log(`[MEGA] 📂 Usando pasta: ${targetFolder}`);
+        console.log(`[MEGA] 📂 Pasta encontrada: ${TARGET_PATH}`);
       } else {
-        console.warn(`[MEGA] ⚠ Pasta "${targetFolder}" não encontrada. Listando tudo.`);
+        console.warn(`[MEGA] ⚠ Pasta "${TARGET_PATH}" não encontrada. Listando tudo.`);
       }
     }
 
@@ -163,20 +152,21 @@ async function syncFiles() {
   }
 }
 
-// ── Rotas da API ───────────────────────────────────────────────
+// ── Rotas da API (TODAS PÚBLICAS) ──────────────────────────────
 
-// Status da conexão
+// Status da conexão (agora público)
 app.get('/api/status', (req, res) => {
   res.json({
     status:    syncStatus,
     error:     syncError,
     lastSync:  lastSync,
     total:     cachedFiles.length,
-    email:     process.env.MEGA_EMAIL || '',
+    public:    true,
+    folder:    TARGET_PATH
   });
 });
 
-// Listar livros (com busca e filtros)
+// Listar livros (com busca e filtros) - TOTALMENTE PÚBLICO
 app.get('/api/books', (req, res) => {
   const { q, ext, folder, sort } = req.query;
 
@@ -213,46 +203,33 @@ app.get('/api/folders', (req, res) => {
   res.json({ folders });
 });
 
-// Forçar re-sincronização
+// Forçar re-sincronização (agora público também)
 app.post('/api/sync', async (req, res) => {
   if (syncStatus === 'connecting' || syncStatus === 'syncing') {
     return res.json({ ok: false, message: 'Sincronização já em andamento' });
   }
 
-  if (!megaStorage) {
-    await connectMega();
-  } else {
-    await syncFiles();
-  }
-
+  await syncFiles();
   res.json({ ok: true, total: cachedFiles.length, lastSync });
 });
 
-// Reconectar com novas credenciais
-app.post('/api/connect', async (req, res) => {
-  const { email, password } = req.body;
-  if (!email || !password) {
-    return res.status(400).json({ ok: false, message: 'Email e senha obrigatórios' });
+// REMOVI a rota /api/connect pois não precisa mais de login
+
+// Rota de download direto (opcional, se quiser baixar os arquivos)
+app.get('/api/download/:filename', async (req, res) => {
+  try {
+    const filename = req.params.filename;
+    const file = cachedFiles.find(f => f.filename === filename);
+    
+    if (!file || !file.link) {
+      return res.status(404).json({ error: 'Arquivo não encontrado' });
+    }
+    
+    // Redirecionar para o link do Mega
+    res.redirect(file.link);
+  } catch (error) {
+    res.status(500).json({ error: 'Erro ao gerar download' });
   }
-
-  // Atualiza temporariamente as variáveis de ambiente (em memória)
-  process.env.MEGA_EMAIL    = email;
-  process.env.MEGA_PASSWORD = password;
-
-  if (megaStorage) {
-    try { megaStorage.close(); } catch (_) {}
-    megaStorage = null;
-  }
-
-  cachedFiles = [];
-  await connectMega();
-
-  res.json({
-    ok:      syncStatus !== 'error',
-    status:  syncStatus,
-    error:   syncError,
-    total:   cachedFiles.length,
-  });
 });
 
 // Serve o frontend para qualquer rota não-API
@@ -264,13 +241,10 @@ app.get('*', (req, res) => {
 app.listen(PORT, async () => {
   console.log(`\n🚀 Servidor rodando em http://localhost:${PORT}`);
   console.log('─'.repeat(50));
-
-  const email = process.env.MEGA_EMAIL;
-  if (email && email !== 'seu@email.com') {
-    console.log(`[MEGA] Iniciando login automático como ${email}...`);
-    await connectMega();
-  } else {
-    console.log('[MEGA] ⚠ Configure MEGA_EMAIL e MEGA_PASSWORD no arquivo .env');
-    console.log('[MEGA] Ou faça login pela interface web em http://localhost:' + PORT);
-  }
+  console.log('[MEGA] 🌐 Modo PÚBLICO - Sem necessidade de login');
+  console.log('[MEGA] 📁 Pasta alvo: Biblioteca de Livros');
+  console.log('[MEGA] 🔗 Link: https://mega.nz/folder/SzYVRJrQ#bBKFBRSe30AAepDyXSbqMA');
+  console.log('─'.repeat(50));
+  
+  await connectMegaPublic();
 });
